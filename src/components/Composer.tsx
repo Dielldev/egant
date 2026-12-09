@@ -33,7 +33,7 @@ import { commandItems, findTrigger, mention, SPACE } from "../lib/composerMenu";
 import { fuzzyFilter, fuzzyScore } from "../lib/fuzzy";
 import { contextFraction } from "../lib/transcript";
 import { modelWindowFor } from "../lib/types";
-import { HARNESSED, selectNextAgent, useEgant, usesChatUi } from "../store";
+import { HARNESSED, selectNextAgent, selectNextModel, useEgant, usesChatUi } from "../store";
 import { AgentPicker, agentName, AGENT_ACCENT, AGENT_PROVIDER } from "./AgentPicker";
 import { ComposerMenu, type MenuItem } from "./ComposerMenu";
 import { ComposerPlusMenu, type PlusView } from "./ComposerPlusMenu";
@@ -107,8 +107,14 @@ export function Composer({
   const focusComposerToken = useEgant((s) => s.focusComposerToken);
   const snapshot = useEgant((s) => s.snapshot);
   const composerAgentPick = useEgant((s) => s.composerAgent);
+  const composerModelPick = useEgant((s) => s.composerModel);
+  const defaultModels = useEgant((s) => s.defaultModels);
   const claudeUsage = useEgant((s) => s.claudeUsage);
   const fetchClaudeUsage = useEgant((s) => s.fetchClaudeUsage);
+  const codexUsage = useEgant((s) => s.codexUsage);
+  const fetchCodexUsage = useEgant((s) => s.fetchCodexUsage);
+  const antigravityUsage = useEgant((s) => s.antigravityUsage);
+  const fetchAntigravityUsage = useEgant((s) => s.fetchAntigravityUsage);
   const opencodeUsage = useEgant((s) => s.opencodeUsage);
   const fetchOpencodeUsage = useEgant((s) => s.fetchOpencodeUsage);
   const catalog = useEgant((s) => s.catalog);
@@ -495,6 +501,22 @@ export function Composer({
     const timer = setInterval(() => void fetchOpencodeUsage(), 5 * 60_000);
     return () => clearInterval(timer);
   }, [opencodeActive, fetchOpencodeUsage]);
+
+  const codexActive = (sessionId == null ? nextAgentId : agent) === "codex";
+  useEffect(() => {
+    if (!codexActive) return;
+    void fetchCodexUsage();
+    const timer = setInterval(() => void fetchCodexUsage(), 5 * 60_000);
+    return () => clearInterval(timer);
+  }, [codexActive, fetchCodexUsage]);
+
+  const antigravityActive = (sessionId == null ? nextAgentId : agent) === "antigravity";
+  useEffect(() => {
+    if (!antigravityActive) return;
+    void fetchAntigravityUsage();
+    const timer = setInterval(() => void fetchAntigravityUsage(), 5 * 60_000);
+    return () => clearInterval(timer);
+  }, [antigravityActive, fetchAntigravityUsage]);
 
   // Pasted images ride along as real attachments — each backend attaches
   // them the way it actually supports (a vision block for Claude, `-i` for
@@ -1224,6 +1246,42 @@ export function Composer({
               <AgentPicker />
             </div>
             <div className="flex shrink-0 items-center gap-2">
+              {!cliAgent && (
+                <UsageMeter
+                  usage={{
+                    inputTokens: 0,
+                    outputTokens: 0,
+                    cacheCreationTokens: 0,
+                    cacheReadTokens: 0,
+                    totalTokens: 0,
+                    contextTokens: 0,
+                    contextWindow: 0,
+                    turns: 0,
+                  }}
+                  costUsd={0}
+                  claudeUsage={claudeActive ? claudeUsage : null}
+                  codexUsage={codexActive ? codexUsage : null}
+                  antigravityUsage={antigravityActive ? antigravityUsage : null}
+                  opencodeUsage={opencodeActive ? opencodeUsage : null}
+                  showPercent
+                  model={
+                    nextAgentId
+                      ? selectNextModel(composerModelPick, defaultModels, nextAgentId) || null
+                      : null
+                  }
+                  onRefresh={
+                    antigravityActive
+                      ? () => fetchAntigravityUsage(true)
+                      : claudeActive
+                        ? fetchClaudeUsage
+                        : codexActive
+                          ? fetchCodexUsage
+                          : opencodeActive
+                            ? fetchOpencodeUsage
+                            : undefined
+                  }
+                />
+              )}
               {plusMenu}
               {sendButton}
             </div>
@@ -1352,16 +1410,39 @@ export function Composer({
             </button>
           )}
           {agent != null && <ModeInfo sessionId={sessionId} agent={agent} mode={mode} />}
-          {transcript && (
-            <UsageMeter
-              usage={transcript.usage}
-              costUsd={transcript.totalCostUsd}
-              claudeUsage={claudeActive ? claudeUsage : null}
-              opencodeUsage={opencodeActive ? opencodeUsage : null}
-              showPercent
-              modelWindow={modelWindow}
-            />
-          )}
+          <UsageMeter
+            usage={
+              transcript?.usage ?? {
+                inputTokens: 0,
+                outputTokens: 0,
+                cacheCreationTokens: 0,
+                cacheReadTokens: 0,
+                totalTokens: 0,
+                contextTokens: 0,
+                contextWindow: 0,
+                turns: 0,
+              }
+            }
+            costUsd={transcript?.totalCostUsd ?? 0}
+            claudeUsage={claudeActive ? claudeUsage : null}
+            codexUsage={codexActive ? codexUsage : null}
+            antigravityUsage={antigravityActive ? antigravityUsage : null}
+            opencodeUsage={opencodeActive ? opencodeUsage : null}
+            showPercent
+            modelWindow={modelWindow}
+            model={transcript?.model ?? session?.modelOverride ?? null}
+            onRefresh={
+              antigravityActive
+                ? () => fetchAntigravityUsage(true)
+                : claudeActive
+                  ? fetchClaudeUsage
+                  : codexActive
+                    ? fetchCodexUsage
+                    : opencodeActive
+                      ? fetchOpencodeUsage
+                      : undefined
+            }
+          />
         </div>
       </div>
       {lightbox}

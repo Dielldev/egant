@@ -31,7 +31,9 @@
 
 use crate::agents::AgentId;
 use crate::runner::{Runner, TurnRequest, TurnTranslator};
-use crate::{Harness, HarnessEvent, PermissionDecision, PermissionMode, SessionId};
+use crate::{
+    Harness, HarnessEvent, PermissionDecision, PermissionMode, SessionId, TurnProgress, TurnUsage,
+};
 use anyhow::{Context as _, Result};
 use async_channel::Receiver;
 use async_trait::async_trait;
@@ -208,6 +210,19 @@ impl Harness for AntigravityRun {
     }
 }
 
+/// Default context window for Antigravity frontier models when the CLI does not
+/// report one on the wire. Matches `models::parse_antigravity`.
+const ANTIGRAVITY_CONTEXT_WINDOW: u64 = 1_000_000;
+
+/// Metadata held when `result` announces a failure without an error message,
+/// so `end_turn` can pair it with the real explanation from `stderr` (such as
+/// `AGY_ERROR` JSON) and settle the turn once.
+struct DeferredFailure {
+    status: String,
+    duration_ms: Option<u64>,
+    usage: TurnUsage,
+}
+
 /// Per-turn accounting, reset when the turn settles.
 #[derive(Default)]
 struct TurnAcc {
@@ -215,10 +230,31 @@ struct TurnAcc {
     /// Whether any assistant text reached the transcript this turn, so the
     /// closing `result`'s `response` is only used as a fallback.
     spoke: bool,
-    failed: bool,
+    /// Accumulated assistant prose for this turn, used only to detect when a
+    /// buggy `result.response` echoes the reply already in the transcript.
+    spoken_text: String,
+    /// Whether a concrete, non-retryable `HarnessEvent::Error` was already
+    /// emitted mid-turn.
+    error_emitted: bool,
+    /// Last concrete error emitted mid-turn, to avoid duplicating the same
+    /// text when `result` settles.
+    last_error: Option<String>,
+    /// Number of transient/retry error steps seen this turn (for `Retrying`
+    /// status progress). Cleared if the turn ends with `SUCCESS`.
+    retry_count: u32,
+    /// Error step indices already handled so `ACTIVE` + `DONE` never double-emit.
+    seen_error_steps: HashSet<u64>,
     /// Whether a step already gave a live context reading, so the turn's own
     /// usage — a sum over every step — doesn't overwrite it.
     context_seen: bool,
+    /// Running sum of per-step usage across `agent_response` steps, kept as a
+    /// fallback if the turn fails or is interrupted before `result` arrives.
+    step_usage: TurnUsage,
+    /// Pending failed `result` waiting for `end_turn`'s `stderr`.
+    deferred_failure: Option<DeferredFailure>,
+    /// Last few non-JSON stdout lines, kept in case the CLI prints an error to
+    /// stdout and exits non-zero with empty stderr.
+    unparsed_lines: Vec<String>,
 }
 
 struct AntigravityTranslator {
@@ -279,11 +315,19 @@ impl AntigravityTranslator {
         result: Option<String>,
         is_error: bool,
         duration_ms: Option<u64>,
-        usage: crate::TurnUsage,
+        usage: TurnUsage,
     ) -> Vec<HarnessEvent> {
         let turn = std::mem::take(&mut self.turn);
         self.settled = true;
         self.texts.clear();
+        let mut usage = if usage.is_reported() {
+            usage
+        } else {
+            turn.step_usage
+        };
+        if usage.is_reported() && usage.context_window == 0 {
+            usage.context_window = ANTIGRAVITY_CONTEXT_WINDOW;
+        }
         let mut events = Vec::new();
         // The turn's usage sums every model call in it, so it only stands in
         // for the context reading when no step gave a live one.
@@ -308,8 +352,23 @@ impl AntigravityTranslator {
         events
     }
 
+    fn capture_conversation(&mut self, value: &Value) {
+        if self.conversation.is_none()
+            && let Some(id) = value
+                .get("conversation_id")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+        {
+            self.conversation = Some(id.to_string());
+        }
+    }
+
     fn translate_init(&mut self, value: &Value) -> Vec<HarnessEvent> {
-        if let Some(id) = value.get("conversation_id").and_then(Value::as_str) {
+        if let Some(id) = value
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+        {
             self.conversation = Some(id.to_string());
         }
         self.init_model = value
@@ -335,6 +394,7 @@ impl AntigravityTranslator {
     }
 
     fn translate_step(&mut self, step: &Value) -> Vec<HarnessEvent> {
+        self.capture_conversation(step);
         let index = step.get("step_index").and_then(Value::as_u64).unwrap_or(0);
         let state = match step.get("state").and_then(Value::as_str) {
             Some(state) if state.eq_ignore_ascii_case("done") => StepState::Done,
@@ -342,7 +402,6 @@ impl AntigravityTranslator {
             Some(state) if state.eq_ignore_ascii_case("error") => StepState::Error,
             _ => StepState::Active,
         };
-        let done = state != StepState::Active;
         let kind = step
             .get("step_type")
             .and_then(Value::as_str)
@@ -355,7 +414,7 @@ impl AntigravityTranslator {
             return Vec::new();
         }
         if kind == "agent_response" {
-            return self.translate_response(index, done, delta, step.get("usage"));
+            return self.translate_response(index, state, delta, step);
         }
         if kind.contains("think") || kind.contains("reason") {
             return if delta.is_empty() {
@@ -367,17 +426,7 @@ impl AntigravityTranslator {
             };
         }
         if kind.contains("error") {
-            self.turn.failed = true;
-            let message = if delta.is_empty() {
-                step.get("error")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Antigravity reported an error")
-            } else {
-                delta
-            };
-            return vec![HarnessEvent::Error {
-                message: message.to_string(),
-            }];
+            return self.translate_error_step(index, state, delta, step);
         }
         // Anything else carrying a `tool_info` is a tool call; a step type
         // that is neither (a checkpoint, say) contributes nothing.
@@ -387,13 +436,69 @@ impl AntigravityTranslator {
         }
     }
 
+    fn translate_error_step(
+        &mut self,
+        index: u64,
+        state: StepState,
+        delta: &str,
+        step: &Value,
+    ) -> Vec<HarnessEvent> {
+        let extracted = extract_step_error(delta, step);
+        // An active error step with no message yet will be followed by DONE/ERROR.
+        if state == StepState::Active && extracted.is_none() {
+            return Vec::new();
+        }
+        if !self.turn.seen_error_steps.insert(index) {
+            return Vec::new();
+        }
+
+        match extracted {
+            // `agy` emits `ERROR_MESSAGE` steps during transient server retries
+            // (HTTP 503 capacity, connection resets) often without carrying the
+            // detail on the `step_update` frame, and then recovers cleanly.
+            // Surface those as live `Retrying` progress rather than spamming
+            // dozens of permanent "Antigravity reported an error" cards; if the
+            // turn truly fails, `result.error` or `stderr` reports the real cause.
+            None => {
+                self.turn.retry_count = self.turn.retry_count.saturating_add(1);
+                vec![HarnessEvent::Progress {
+                    progress: Some(TurnProgress::Retrying {
+                        attempt: self.turn.retry_count,
+                        max_retries: 0,
+                        retry_at_ms: crate::unix_now_ms(),
+                        reason: "Antigravity is retrying after a transient error".to_string(),
+                    }),
+                }]
+            }
+            Some(message) if is_transient_retry_error(&message) => {
+                self.turn.retry_count = self.turn.retry_count.saturating_add(1);
+                let attempt = parse_retry_attempt(&message).unwrap_or(self.turn.retry_count);
+                vec![HarnessEvent::Progress {
+                    progress: Some(TurnProgress::Retrying {
+                        attempt,
+                        max_retries: 0,
+                        retry_at_ms: crate::unix_now_ms(),
+                        reason: clean_retry_reason(&message),
+                    }),
+                }]
+            }
+            Some(message) => {
+                let clean = format_agy_error_text(&message);
+                self.turn.error_emitted = true;
+                self.turn.last_error = Some(clean.clone());
+                vec![HarnessEvent::Error { message: clean }]
+            }
+        }
+    }
+
     fn translate_response(
         &mut self,
         index: u64,
-        done: bool,
+        state: StepState,
         delta: &str,
-        usage: Option<&Value>,
+        step: &Value,
     ) -> Vec<HarnessEvent> {
+        let done = state != StepState::Active;
         let mut events = Vec::new();
         if !delta.is_empty() {
             self.texts.entry(index).or_default().push_str(delta);
@@ -406,12 +511,13 @@ impl AntigravityTranslator {
             // conversation so far, which is what the context meter shows.
             // (The closing `result` sums every call, and would read as several
             // windows' worth after one multi-step turn.)
-            let step_usage = usage.map(turn_usage).unwrap_or_default();
+            let step_usage = step.get("usage").map(turn_usage).unwrap_or_default();
             if step_usage.is_reported() {
                 self.turn.context_seen = true;
+                accumulate_usage(&mut self.turn.step_usage, step_usage);
                 events.push(HarnessEvent::ContextUpdate {
                     context_tokens: step_usage.total_tokens(),
-                    context_window: 0,
+                    context_window: ANTIGRAVITY_CONTEXT_WINDOW,
                 });
             }
             // Settled text drops the newline the CLI closes every reply with.
@@ -419,9 +525,36 @@ impl AntigravityTranslator {
             let text = text.trim_end();
             if !text.is_empty() {
                 self.turn.spoke = true;
+                if !self.turn.spoken_text.is_empty() {
+                    self.turn.spoken_text.push('\n');
+                }
+                self.turn.spoken_text.push_str(text);
                 events.push(HarnessEvent::AssistantMessage {
                     text: text.to_string(),
                 });
+            }
+            // A `agent_response` / `PLANNER_RESPONSE` step can itself end in
+            // `ERROR` (for example a mid-stream disconnect or 400).
+            if state == StepState::Error
+                && let Some(err) = extract_step_error("", step)
+            {
+                if is_transient_retry_error(&err) {
+                    self.turn.retry_count = self.turn.retry_count.saturating_add(1);
+                    let attempt = parse_retry_attempt(&err).unwrap_or(self.turn.retry_count);
+                    events.push(HarnessEvent::Progress {
+                        progress: Some(TurnProgress::Retrying {
+                            attempt,
+                            max_retries: 0,
+                            retry_at_ms: crate::unix_now_ms(),
+                            reason: clean_retry_reason(&err),
+                        }),
+                    });
+                } else {
+                    let clean = format_agy_error_text(&err);
+                    self.turn.error_emitted = true;
+                    self.turn.last_error = Some(clean.clone());
+                    events.push(HarnessEvent::Error { message: clean });
+                }
             }
         }
         events
@@ -478,16 +611,22 @@ impl AntigravityTranslator {
 
     fn translate_result(&mut self, value: &Value) -> Vec<HarnessEvent> {
         let result = value.get("result").unwrap_or(&Value::Null);
+        self.capture_conversation(result);
         let status = result
             .get("status")
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_ascii_lowercase();
         let response = result.get("response").and_then(Value::as_str).unwrap_or("");
-        let failed = self.turn.failed
-            || ["error", "fail", "cancel", "timeout", "abort"]
-                .iter()
-                .any(|word| status.contains(word));
+        let result_error =
+            extract_value_error(result.get("error")).map(|e| format_agy_error_text(&e));
+        // Only an explicit non-success status (or an explicit `result.error`)
+        // means the turn failed. Transient error steps earlier in the turn do
+        // not poison a turn whose closing `result` reports `SUCCESS`.
+        let status_failed = !status.is_empty() && status != "success";
+        let failed = status_failed
+            || result_error.is_some()
+            || (status.is_empty() && self.turn.error_emitted);
         let usage = result.get("usage").map(turn_usage).unwrap_or_default();
         let duration_ms = result
             .get("duration_seconds")
@@ -512,40 +651,287 @@ impl AntigravityTranslator {
         // A turn whose steps never carried the reply still has it here.
         if !failed && !self.turn.spoke && !response.is_empty() {
             events.push(HarnessEvent::AssistantMessage {
-                text: response.to_string(),
+                text: response.trim_end().to_string(),
             });
         }
-        let message = if failed && !self.turn.failed {
-            // A failed turn that raised no error step of its own: say what
-            // the CLI said about it. When the assistant already spoke during
-            // the turn, its reply is already in the transcript — never duplicate
-            // that response text as an error notice.
-            if self.turn.spoke {
-                None
-            } else if response.is_empty() {
-                Some(format!(
-                    "Antigravity ended the turn with status `{status}`."
-                ))
-            } else {
-                Some(response.to_string())
+
+        if failed {
+            // Priority 1: explicit `result.error` — ALWAYS surface it (unless
+            // identical to a mid-turn Error already shown), even if the
+            // assistant spoke earlier in the turn before failing.
+            if let Some(err) = result_error {
+                let duplicate = self.turn.last_error.as_deref() == Some(err.as_str());
+                let msg = if duplicate { None } else { Some(err) };
+                events.extend(self.settle(msg, true, duration_ms, usage));
+                return events;
             }
-        } else {
-            None
-        };
-        events.extend(self.settle(message, failed, duration_ms, usage));
+            // Priority 2: a concrete mid-turn error was already shown; settle
+            // cleanly without inventing a second notice.
+            if self.turn.error_emitted {
+                events.extend(self.settle(None, true, duration_ms, usage));
+                return events;
+            }
+            // Priority 3: `response` carries the failure message (and does not
+            // merely echo prose the assistant already streamed).
+            let trimmed_response = response.trim();
+            if !trimmed_response.is_empty() {
+                let duplicates_spoken = self.turn.spoke
+                    && (trimmed_response == self.turn.spoken_text.trim()
+                        || self.turn.spoken_text.trim().ends_with(trimmed_response));
+                let msg = if duplicates_spoken {
+                    None
+                } else {
+                    Some(format_agy_error_text(trimmed_response))
+                };
+                events.extend(self.settle(msg, true, duration_ms, usage));
+                return events;
+            }
+            // Priority 4: `result` said ERROR with no `error` and no `response`.
+            // Hold settlement until `end_turn` so `stderr` (`AGY_ERROR` JSON or
+            // `error:` lines) provides the real reason in a single `TurnEnded`.
+            self.turn.deferred_failure = Some(DeferredFailure {
+                status: if status.is_empty() {
+                    "error".to_string()
+                } else {
+                    status
+                },
+                duration_ms,
+                usage,
+            });
+            return events;
+        }
+
+        events.extend(self.settle(None, false, duration_ms, usage));
         events
     }
 }
 
-/// The token accounting of a `result`. Thinking tokens are output the model
-/// produced, so they count with the reply rather than vanishing.
-fn turn_usage(usage: &Value) -> crate::TurnUsage {
+/// The token accounting of a step or `result`. `agy`'s `output_tokens` already
+/// includes `thinking_tokens` (verified live: `input_tokens + output_tokens ==
+/// total_tokens`), so `thinking_tokens` is only folded in if a future/older
+/// build reports `output_tokens` exclusively smaller than `thinking_tokens`.
+fn turn_usage(usage: &Value) -> TurnUsage {
     let count = |key: &str| usage.get(key).and_then(Value::as_u64).unwrap_or(0);
-    crate::TurnUsage {
-        input_tokens: count("input_tokens"),
-        output_tokens: count("output_tokens").saturating_add(count("thinking_tokens")),
-        cache_read_tokens: count("cache_read_tokens"),
+    let input = count("input_tokens");
+    let raw_output = count("output_tokens");
+    let thinking = count("thinking_tokens");
+    let cache_read = count("cache_read_tokens");
+    let total = usage.get("total_tokens").and_then(Value::as_u64);
+    let output = match total {
+        // When `input + raw_output == total` (or `raw_output >= thinking`),
+        // `output_tokens` already includes thinking tokens.
+        Some(t) if input.saturating_add(raw_output) == t => raw_output,
+        _ if thinking > 0 && raw_output < thinking => raw_output.saturating_add(thinking),
+        _ => raw_output,
+    };
+    TurnUsage {
+        input_tokens: input,
+        output_tokens: output,
+        cache_read_tokens: cache_read,
+        context_window: ANTIGRAVITY_CONTEXT_WINDOW,
         ..Default::default()
+    }
+}
+
+fn accumulate_usage(acc: &mut TurnUsage, step: TurnUsage) {
+    acc.input_tokens = acc.input_tokens.saturating_add(step.input_tokens);
+    acc.output_tokens = acc.output_tokens.saturating_add(step.output_tokens);
+    acc.cache_creation_tokens = acc
+        .cache_creation_tokens
+        .saturating_add(step.cache_creation_tokens);
+    acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(step.cache_read_tokens);
+    if step.context_window > 0 {
+        acc.context_window = step.context_window;
+    }
+}
+
+/// Extracts an error string from any of the shapes `agy` uses on `error`
+/// fields: bare string, `{ message }`, `{ short_error }`, `{ detail }`.
+fn extract_value_error(val: Option<&Value>) -> Option<String> {
+    let v = val?;
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        return (!trimmed.is_empty()).then(|| trimmed.to_string());
+    }
+    for key in ["short_error", "message", "error", "detail", "reason"] {
+        if let Some(s) = v.get(key).and_then(Value::as_str) {
+            let trimmed = s.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
+}
+
+fn extract_step_error(delta: &str, step: &Value) -> Option<String> {
+    let trimmed_delta = delta.trim();
+    if !trimmed_delta.is_empty() {
+        return Some(trimmed_delta.to_string());
+    }
+    for key in ["error", "error_info", "error_message", "message"] {
+        if let Some(msg) = extract_value_error(step.get(key)) {
+            return Some(msg);
+        }
+    }
+    if let Some(info) = step.get("tool_info")
+        && let Some(msg) = error_message(info)
+    {
+        return Some(msg);
+    }
+    None
+}
+
+fn is_transient_retry_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    lower.contains("api error (attempt ")
+        || lower.contains("no capacity available")
+        || lower.contains("retrying")
+        || lower.contains("connection reset by peer")
+        || (lower.contains("http 503")
+            || lower.contains("code 503")
+            || lower.contains("unavailable"))
+}
+
+fn parse_retry_attempt(message: &str) -> Option<u32> {
+    let marker = "attempt ";
+    let lower = message.to_ascii_lowercase();
+    let idx = lower.find(marker)?;
+    let rest = &message[idx + marker.len()..];
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    digits.parse().ok()
+}
+
+fn clean_retry_reason(message: &str) -> String {
+    let lower = message.to_ascii_lowercase();
+    if lower.contains("no capacity available") {
+        return "model capacity unavailable (HTTP 503)".to_string();
+    }
+    if lower.contains("connection reset") {
+        return "connection reset".to_string();
+    }
+    if lower.contains("503") || lower.contains("unavailable") {
+        return "service temporarily unavailable".to_string();
+    }
+    let first = message.lines().next().unwrap_or(message).trim();
+    if first.chars().count() > 90 {
+        format!("{}…", first.chars().take(89).collect::<String>())
+    } else {
+        first.to_string()
+    }
+}
+
+/// Parses an `AGY_ERROR: {...}` JSON object into a concise, human-readable
+/// two-line string (`<human message>\n<STATUS> (code <N>)`), dropping raw JSON
+/// noise like `error_id` and `retryable`.
+fn parse_agy_error_json(json_str: &str) -> Option<String> {
+    let val: Value = serde_json::from_str(json_str.trim()).ok()?;
+    let short = val
+        .get("short_error")
+        .or_else(|| val.get("message"))
+        .and_then(Value::as_str)?
+        .trim();
+    if short.is_empty() {
+        return None;
+    }
+    let status = val.get("status").and_then(Value::as_str).unwrap_or("");
+    let code = val.get("error_code").and_then(Value::as_i64);
+    let code_kind = val.get("code_kind").and_then(Value::as_str).unwrap_or("");
+
+    // Strip redundant leading `"RESOURCE_EXHAUSTED (code 429): "` from the
+    // headline and move the status/code onto a clean detail line.
+    let (headline, detail) = if let Some((_, rest)) = short.split_once("): ")
+        && !status.is_empty()
+        && short.starts_with(status)
+    {
+        let tag = match code {
+            Some(c) if code_kind.eq_ignore_ascii_case("http") => format!("{status} (HTTP {c})"),
+            Some(c) => format!("{status} (code {c})"),
+            None => status.to_string(),
+        };
+        (rest.trim().to_string(), Some(tag))
+    } else {
+        let tag = match (status.is_empty(), code) {
+            (false, Some(c)) if !short.contains(status) => Some(format!("{status} (code {c})")),
+            _ => None,
+        };
+        (short.to_string(), tag)
+    };
+
+    Some(match detail {
+        Some(tag) => format!("{headline}\n{tag}"),
+        None => headline,
+    })
+}
+
+/// Cleans an Antigravity error message from `result.error`, a step, or `stderr`.
+fn format_agy_error_text(raw: &str) -> String {
+    for line in raw.lines().rev() {
+        if let Some(json_part) = line.trim().strip_prefix("AGY_ERROR:")
+            && let Some(parsed) = parse_agy_error_json(json_part)
+        {
+            return parsed;
+        }
+    }
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("error:") {
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            return rest.to_string();
+        }
+    }
+    trimmed.to_string()
+}
+
+/// Turns `agy`'s `stderr` on a failed exit into a clear, user-facing error.
+/// Prefers structured `AGY_ERROR` JSON or `error:` lines over raw CLI noise
+/// (such as `root agent idle; waiting for 1 background task(s)`), falling back
+/// to `runner::exit_message` when `stderr` has no structured marker.
+fn format_agy_stderr(code: Option<i32>, stderr: Option<&str>, unparsed: &[String]) -> String {
+    if let Some(tail) = stderr {
+        for line in tail.lines().rev() {
+            if let Some(json_part) = line.trim().strip_prefix("AGY_ERROR:")
+                && let Some(parsed) = parse_agy_error_json(json_part)
+            {
+                return parsed;
+            }
+        }
+        let error_lines: Vec<&str> = tail
+            .lines()
+            .map(str::trim)
+            .filter(|l| {
+                !l.is_empty()
+                    && !l.starts_with("root agent idle;")
+                    && !l.starts_with("warning:")
+                    && !l.starts_with("AGY_ERROR:")
+            })
+            .collect();
+        if let Some(first_err) = error_lines.iter().position(|l| l.starts_with("error:")) {
+            let mut out = Vec::new();
+            for (i, line) in error_lines[first_err..].iter().enumerate() {
+                if i == 0 {
+                    out.push(line.strip_prefix("error:").unwrap_or(line).trim());
+                } else {
+                    out.push(line);
+                }
+            }
+            let joined = out.join("\n").trim().to_string();
+            if !joined.is_empty() {
+                return joined;
+            }
+        }
+    }
+
+    if let Some(code) = code {
+        if stderr.is_none() && !unparsed.is_empty() {
+            let joined = unparsed.join("\n");
+            return crate::runner::exit_message("agy", code, Some(&joined));
+        }
+        crate::runner::exit_message("agy", code, stderr)
+    } else if let Some(tail) = stderr {
+        tail.trim().to_string()
+    } else {
+        "Antigravity ended unexpectedly.".to_string()
     }
 }
 
@@ -657,6 +1043,57 @@ fn normalize_tool_call(name: &str, input: Value) -> (String, Value) {
                 ],
             )
             .unwrap_or_default();
+            // Multi-edit calls (`edit_file { Edits: [...] }` or
+            // `multi_replace_file_content { ReplacementChunks: [...] }`) carry
+            // an array of hunks; normalize onto `MultiEdit` so the diff viewer
+            // renders every hunk instead of an empty edit.
+            if let Some(chunks) = ["Edits", "edits", "ReplacementChunks", "replacement_chunks"]
+                .iter()
+                .find_map(|key| input.get(*key).and_then(Value::as_array))
+                .filter(|arr| !arr.is_empty())
+            {
+                let edits: Vec<Value> = chunks
+                    .iter()
+                    .map(|chunk| {
+                        let old_string = pick_field(
+                            chunk,
+                            &[
+                                "Target",
+                                "target",
+                                "TargetContent",
+                                "target_content",
+                                "old_string",
+                                "oldString",
+                                "old_text",
+                                "oldText",
+                            ],
+                        )
+                        .unwrap_or_default();
+                        let new_string = pick_field(
+                            chunk,
+                            &[
+                                "Replacement",
+                                "replacement",
+                                "ReplacementContent",
+                                "replacement_content",
+                                "new_string",
+                                "newString",
+                                "new_text",
+                                "newText",
+                            ],
+                        )
+                        .unwrap_or_default();
+                        serde_json::json!({
+                            "old_string": old_string,
+                            "new_string": new_string,
+                        })
+                    })
+                    .collect();
+                return (
+                    "MultiEdit".to_string(),
+                    serde_json::json!({ "file_path": file_path, "edits": edits }),
+                );
+            }
             let mut val = serde_json::json!({ "file_path": file_path });
             if let Some(old_string) = pick_field(
                 &input,
@@ -699,6 +1136,42 @@ fn normalize_tool_call(name: &str, input: Value) -> (String, Value) {
                 "Bash".to_string(),
                 serde_json::json!({ "command": command }),
             )
+        }
+        "grep_search" => {
+            let mut val = input.clone();
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(pattern) = pick_field(&input, &["Query", "query", "Pattern", "pattern"])
+                {
+                    obj.insert("pattern".into(), Value::String(pattern));
+                }
+                if let Some(path) = pick_field(&input, &["SearchPath", "search_path", "path"]) {
+                    obj.insert("path".into(), Value::String(path));
+                }
+            }
+            ("Grep".to_string(), val)
+        }
+        "find_by_name" => {
+            let mut val = input.clone();
+            if let Some(obj) = val.as_object_mut() {
+                if let Some(pattern) = pick_field(&input, &["Pattern", "pattern"]) {
+                    obj.insert("pattern".into(), Value::String(pattern));
+                }
+                if let Some(path) =
+                    pick_field(&input, &["SearchDirectory", "search_directory", "path"])
+                {
+                    obj.insert("path".into(), Value::String(path));
+                }
+            }
+            ("Glob".to_string(), val)
+        }
+        "list_dir" => {
+            let mut val = input.clone();
+            if let Some(obj) = val.as_object_mut()
+                && let Some(path) = pick_field(&input, &["DirectoryPath", "directory_path", "path"])
+            {
+                obj.insert("path".into(), Value::String(path));
+            }
+            ("list_dir".to_string(), val)
         }
         _ => (name.to_string(), input),
     }
@@ -826,6 +1299,13 @@ impl TurnTranslator for AntigravityTranslator {
             Ok(value) => value,
             Err(error) => {
                 log::debug!("antigravity unparsed line: {line} ({error})");
+                let trimmed = line.trim();
+                if !trimmed.is_empty() {
+                    self.turn.unparsed_lines.push(trimmed.to_string());
+                    if self.turn.unparsed_lines.len() > 8 {
+                        self.turn.unparsed_lines.remove(0);
+                    }
+                }
                 return Vec::new();
             }
         };
@@ -836,6 +1316,15 @@ impl TurnTranslator for AntigravityTranslator {
                 None => Vec::new(),
             },
             Some("result") => self.translate_result(&value),
+            Some("error") => {
+                let raw = extract_value_error(value.get("error"))
+                    .or_else(|| extract_value_error(Some(&value)))
+                    .unwrap_or_else(|| "Antigravity reported an error".to_string());
+                let clean = format_agy_error_text(&raw);
+                self.turn.error_emitted = true;
+                self.turn.last_error = Some(clean.clone());
+                vec![HarnessEvent::Error { message: clean }]
+            }
             _ => Vec::new(),
         }
     }
@@ -846,23 +1335,38 @@ impl TurnTranslator for AntigravityTranslator {
         exit: Option<i32>,
         stderr: Option<&str>,
     ) -> Vec<HarnessEvent> {
-        // A turn `result` already settled: the process winding down afterwards
-        // is not news — and neither is an interrupt or a shutdown that lands
-        // while it does, which has no turn left to interrupt. Only a bad exit
-        // still is.
-        if self.settled && exit.unwrap_or(0) == 0 {
+        // Once `translate_result` settled the turn, never emit a second
+        // `TurnEnded` when the process exits (even on non-zero exit: `agy`
+        // exits 1 or 3 after already emitting its `result` error envelope).
+        if self.settled {
             return Vec::new();
         }
-        let usage = crate::TurnUsage::default();
+        // A `result` with `status: "ERROR"` and no inline error detail waited
+        // for `stderr` so we can surface the real cause (e.g. `AGY_ERROR` JSON)
+        // in one clean `TurnEnded`.
+        if let Some(deferred) = self.turn.deferred_failure.take() {
+            let message = if interrupted {
+                "Interrupted.".to_string()
+            } else if stderr.is_some() || !self.turn.unparsed_lines.is_empty() {
+                format_agy_stderr(exit, stderr, &self.turn.unparsed_lines)
+            } else {
+                format!(
+                    "Antigravity ended the turn with status `{}`.",
+                    deferred.status
+                )
+            };
+            return self.settle(Some(message), true, deferred.duration_ms, deferred.usage);
+        }
+        let usage = TurnUsage::default();
         if interrupted {
             self.settle(Some("Interrupted.".to_string()), true, None, usage)
         } else if let Some(code) = exit.filter(|code| *code != 0) {
             // stdout says nothing when the CLI fails before the turn starts —
-            // a conversation that no longer exists, a login that lapsed.
-            // stderr says why.
-            let message = crate::runner::exit_message("agy", code, stderr);
+            // a conversation that no longer exists, a login that lapsed, quota
+            // exhausted. stderr (often with `AGY_ERROR`) says why.
+            let message = format_agy_stderr(Some(code), stderr, &self.turn.unparsed_lines);
             self.settle(Some(message), true, None, usage)
-        } else if self.turn.failed {
+        } else if self.turn.error_emitted {
             // Already surfaced as an error notice mid-turn; settle quietly.
             self.settle(None, true, None, usage)
         } else {
@@ -1476,6 +1980,139 @@ mod tests {
         let mut t = translator();
         assert!(t.push_line("not json at all").is_empty());
         assert!(t.push_line(r#"{"event":"something_new"}"#).is_empty());
+    }
+
+    #[test]
+    fn result_error_field_is_surfaced_even_after_assistant_spoke_and_not_duplicated_on_exit() {
+        let mut t = translator();
+        t.build("hi", &[]);
+        t.push_line(&step(1, "ACTIVE", "agent_response", "Checking files..."));
+        t.push_line(&step(1, "DONE", "agent_response", "\n"));
+        let events = t.push_line(
+            r#"{"event":"result","result":{"conversation_id":"c-1","status":"ERROR","response":"","error":"Individual quota reached. Resets in 2h.","duration_seconds":1.2,"usage":{"input_tokens":500,"output_tokens":10,"thinking_tokens":0,"cache_read_tokens":0,"total_tokens":510}}}"#,
+        );
+        match events.last() {
+            Some(HarnessEvent::TurnEnded {
+                is_error, result, ..
+            }) => {
+                assert!(is_error);
+                assert_eq!(
+                    result.as_deref(),
+                    Some("Individual quota reached. Resets in 2h.")
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        // Non-zero exit afterwards must NOT emit a second TurnEnded.
+        assert!(
+            t.end_turn(false, Some(3), Some("error: Individual quota reached"))
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn empty_error_result_defers_to_end_turn_and_formats_agy_error_json() {
+        let mut t = translator();
+        t.build("hi", &[]);
+        // Empty error step emits live Retrying progress, not a blind error card.
+        let step_events = t.push_line(
+            r#"{"event":"step_update","step_update":{"step_index":5,"state":"DONE","step_type":"error_message"}}"#,
+        );
+        assert!(matches!(
+            step_events.as_slice(),
+            [HarnessEvent::Progress {
+                progress: Some(TurnProgress::Retrying { .. })
+            }]
+        ));
+        // Result has status ERROR with empty error & response -> waits for stderr.
+        let res_events = t.push_line(
+            r#"{"event":"result","result":{"status":"ERROR","response":"","duration_seconds":4.0,"usage":{"input_tokens":100,"output_tokens":0}}}"#,
+        );
+        assert!(res_events.is_empty(), "should defer until stderr arrives");
+
+        let stderr = "root agent idle; waiting for 1 background task(s) to finish\n\
+            error: Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h50m43s. (response may be truncated)\n\
+            AGY_ERROR: {\"short_error\":\"RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h50m43s.\",\"status\":\"RESOURCE_EXHAUSTED\",\"error_code\":429,\"code_kind\":\"http\",\"retryable\":true,\"error_id\":\"abc-1\"}";
+        let end = t.end_turn(false, Some(3), Some(stderr));
+        match end.last() {
+            Some(HarnessEvent::TurnEnded {
+                is_error,
+                result,
+                duration_ms,
+                ..
+            }) => {
+                assert!(is_error);
+                assert_eq!(*duration_ms, 4000);
+                assert_eq!(
+                    result.as_deref(),
+                    Some(
+                        "Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h50m43s.\nRESOURCE_EXHAUSTED (HTTP 429)"
+                    )
+                );
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn transient_retry_errors_do_not_poison_a_successful_turn() {
+        let mut t = translator();
+        t.build("hi", &[]);
+        let retry = t.push_line(
+            r#"{"event":"step_update","step_update":{"step_index":13,"state":"DONE","step_type":"error_message","error":"API error (attempt 1): transport error (Unavailable, HTTP 503): No capacity available for model gemini-4-hydrogen-medium"}}"#,
+        );
+        assert!(matches!(
+            retry.as_slice(),
+            [HarnessEvent::Progress {
+                progress: Some(TurnProgress::Retrying { attempt: 1, .. })
+            }]
+        ));
+        t.push_line(&step(14, "DONE", "agent_response", "All done!\n"));
+        let end = t.push_line(
+            r#"{"event":"result","result":{"status":"SUCCESS","response":"All done!\n","duration_seconds":2.0}}"#,
+        );
+        assert!(matches!(
+            end.last(),
+            Some(HarnessEvent::TurnEnded {
+                is_error: false,
+                result: None,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn thinking_tokens_already_inside_output_tokens_are_not_double_counted() {
+        let usage = serde_json::json!({
+            "input_tokens": 13639,
+            "output_tokens": 46,
+            "thinking_tokens": 36,
+            "cache_read_tokens": 0,
+            "total_tokens": 13685
+        });
+        let parsed = turn_usage(&usage);
+        assert_eq!(parsed.input_tokens, 13639);
+        assert_eq!(parsed.output_tokens, 46);
+        assert_eq!(parsed.context_window, ANTIGRAVITY_CONTEXT_WINDOW);
+    }
+
+    #[test]
+    fn multi_edit_preserves_every_hunk() {
+        let (name, input) = normalize_tool_call(
+            "edit_file",
+            serde_json::json!({
+                "Path": "/tmp/a.rs",
+                "Edits": [
+                    { "Target": "foo", "Replacement": "bar" },
+                    { "Target": "baz", "Replacement": "qux" }
+                ]
+            }),
+        );
+        assert_eq!(name, "MultiEdit");
+        assert_eq!(input["file_path"], "/tmp/a.rs");
+        assert_eq!(input["edits"].as_array().unwrap().len(), 2);
+        assert_eq!(input["edits"][0]["old_string"], "foo");
+        assert_eq!(input["edits"][1]["new_string"], "qux");
     }
 
     /// The whole harness through the runner, against a stand-in CLI that

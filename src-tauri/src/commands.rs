@@ -11,10 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use tauri::{AppHandle, Manager, State};
 
 use crate::dto::{
-    ArchivedSessionDto, ChangeDto, ClaudeUsageDto, CloseResultDto, CodexUsageDto, CommitDto,
-    CommitRefDto, ConflictBlockDto, ConflictStatusDto, DiffHunkDto, DiffLineDto, HistoryPageDto,
-    OpencodeUsageDto, RepoRefDto, RepoStatusDto, SendResultDto, SessionContextSummaryDto, StateDto,
-    TranscriptDto, UnmergedFileDto, WorktreeDto,
+    AntigravityUsageDto, ArchivedSessionDto, ChangeDto, ClaudeUsageDto, CloseResultDto,
+    CodexUsageDto, CommitDto, CommitRefDto, ConflictBlockDto, ConflictStatusDto, DiffHunkDto,
+    DiffLineDto, HistoryPageDto, OpencodeUsageDto, RepoRefDto, RepoStatusDto, SendResultDto,
+    SessionContextSummaryDto, StateDto, TranscriptDto, UnmergedFileDto, WorktreeDto,
 };
 use crate::service::{self, DecisionOutcome};
 use crate::sessions;
@@ -1253,6 +1253,27 @@ async fn codex_usage_limits() -> Result<Option<CodexUsageDto>, String> {
     })
 }
 
+/// Antigravity account quota from `agy usage --json`. `Ok(None)` means `agy`
+/// isn't installed or isn't signed in. Pass `force: true` to bypass the
+/// short-lived cache on explicit refreshes or right after a turn settles.
+#[tauri::command]
+async fn antigravity_usage_limits(
+    force: Option<bool>,
+) -> Result<Option<AntigravityUsageDto>, String> {
+    let force = force.unwrap_or(false);
+    log::debug!("antigravity_usage_limits force={force}");
+    tauri::async_runtime::spawn_blocking(move || {
+        egant_harness::usage_limits::fetch_antigravity_force(force)
+            .map(|usage| usage.map(AntigravityUsageDto::from))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+    .map_err(|error| {
+        log::warn!("antigravity_usage_limits failed: {error}");
+        error
+    })
+}
+
 /// OpenCode lifetime and recent stats from local sqlite database and rate limit state.
 #[tauri::command]
 async fn opencode_usage_stats() -> Result<OpencodeUsageDto, String> {
@@ -2145,6 +2166,7 @@ pub fn handlers() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sy
         list_models,
         claude_usage_limits,
         codex_usage_limits,
+        antigravity_usage_limits,
         opencode_usage_stats,
         crate::activity::token_activity,
         wallpaper_data_url,

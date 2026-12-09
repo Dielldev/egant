@@ -2509,6 +2509,8 @@ fn looks_like_a_bad_model_error(message: &str) -> bool {
         "isn't described by this version's model catalog",
         "model metadata for",
         "not supported when using codex",
+        "invalid model selection",
+        "is not recognized as a known model",
     ];
     let lower = message.to_lowercase();
     NEEDLES.iter().any(|needle| lower.contains(needle))

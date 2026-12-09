@@ -846,6 +846,54 @@ impl From<egant_harness::usage_limits::CodexUsage> for CodexUsageDto {
     }
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityBucketDto {
+    pub id: String,
+    pub group: String,
+    pub name: String,
+    pub description: Option<String>,
+    pub window: String,
+    pub used_percent: f64,
+    pub resets_at: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AntigravityUsageDto {
+    pub five_hour: Option<UsageWindowDto>,
+    pub weekly: Option<UsageWindowDto>,
+    pub buckets: Vec<AntigravityBucketDto>,
+}
+
+impl From<egant_harness::usage_limits::AntigravityBucket> for AntigravityBucketDto {
+    fn from(bucket: egant_harness::usage_limits::AntigravityBucket) -> Self {
+        Self {
+            id: bucket.id,
+            group: bucket.group,
+            name: bucket.name,
+            description: bucket.description,
+            window: bucket.window,
+            used_percent: bucket.used_percent,
+            resets_at: bucket.resets_at,
+        }
+    }
+}
+
+impl From<egant_harness::usage_limits::AntigravityUsage> for AntigravityUsageDto {
+    fn from(usage: egant_harness::usage_limits::AntigravityUsage) -> Self {
+        Self {
+            five_hour: usage.five_hour.map(UsageWindowDto::from),
+            weekly: usage.weekly.map(UsageWindowDto::from),
+            buckets: usage
+                .buckets
+                .into_iter()
+                .map(AntigravityBucketDto::from)
+                .collect(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct OpencodeToolUsageDto {

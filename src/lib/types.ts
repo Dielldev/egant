@@ -702,6 +702,22 @@ export interface CodexUsage {
   plan: string | null;
 }
 
+export interface AntigravityBucket {
+  id: string;
+  group: string;
+  name: string;
+  description: string | null;
+  window: string;
+  usedPercent: number;
+  resetsAt: string | null;
+}
+
+export interface AntigravityUsage {
+  fiveHour: UsageWindow | null;
+  weekly: UsageWindow | null;
+  buckets: AntigravityBucket[];
+}
+
 export interface OpencodeToolUsage {
   name: string;
   count: number;

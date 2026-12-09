@@ -25,6 +25,7 @@ import type {
   AgentCatalogEntry,
   AgentModel,
   AgentStatus,
+  AntigravityUsage,
   CheckoutPlan,
   ClaudeUsage,
   CodexUsage,
@@ -657,6 +658,8 @@ interface EgantStore {
   fetchClaudeUsage: () => Promise<void>;
   codexUsage: CodexUsage | null;
   fetchCodexUsage: () => Promise<void>;
+  antigravityUsage: AntigravityUsage | null;
+  fetchAntigravityUsage: (force?: boolean) => Promise<void>;
 
   /** OpenCode lifetime tokens, messages, session counts, and rate limit status. */
   opencodeUsage: OpencodeUsageStats | null;
@@ -1644,9 +1647,11 @@ export const useEgant = create<EgantStore>()((set, get) => {
         saveDoneSessions(doneSessions);
       }
       get().refreshChanges();
-      // Only a Claude turn moves Claude's own usage windows.
+      // Only that agent's turn moves its own usage windows.
       const session = get().snapshot?.sessions.find((s) => s.id === sessionId);
       if (session?.agent === "claude") void get().fetchClaudeUsage();
+      if (session?.agent === "codex") void get().fetchCodexUsage();
+      if (session?.agent === "antigravity") void get().fetchAntigravityUsage(true);
       if (session?.agent === "opencode") void get().fetchOpencodeUsage();
     }
   }
@@ -2207,6 +2212,20 @@ export const useEgant = create<EgantStore>()((set, get) => {
         const usage = await api.codexUsageLimits();
         log.debug("store", usage ? "codex usage refreshed" : "codex usage unavailable");
         set({ codexUsage: usage });
+      } catch {
+        // Keep whatever was last known.
+      }
+    },
+
+    antigravityUsage: null,
+    fetchAntigravityUsage: async (force = false) => {
+      try {
+        const usage = await api.antigravityUsageLimits(force);
+        log.debug(
+          "store",
+          usage ? "antigravity usage refreshed" : "antigravity usage unavailable",
+        );
+        set({ antigravityUsage: usage });
       } catch {
         // Keep whatever was last known.
       }

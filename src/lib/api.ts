@@ -10,6 +10,7 @@ import type {
   AgentModel,
   AgentStatus,
   AgentUpdate,
+  AntigravityUsage,
   ArchivedSession,
   CatalogSkill,
   CheckoutPlan,
@@ -317,6 +318,12 @@ export const api = {
    * isn't signed in with a ChatGPT account. Backend-cached like Claude's. */
   codexUsageLimits: () =>
     traced("codex_usage_limits", "", () => invoke<CodexUsage | null>("codex_usage_limits")),
+  /** Antigravity account quota, from `agy usage --json`. `null` when `agy`
+   * isn't installed or signed in. */
+  antigravityUsageLimits: (force = false) =>
+    traced("antigravity_usage_limits", force ? "force" : "", () =>
+      invoke<AntigravityUsage | null>("antigravity_usage_limits", { force }),
+    ),
   opencodeUsageStats: () =>
     traced("opencode_usage_stats", "", () => invoke<OpencodeUsageStats>("opencode_usage_stats")),
   /** Tokens per agent, model and day, read from the CLIs' own logs. The

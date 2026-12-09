@@ -287,8 +287,8 @@ fn build_status(id: AgentId) -> AgentStatus {
                 (conn, email, name, plan)
             }
             AgentId::Antigravity => {
-                let (conn, email) = antigravity_login();
-                (conn, email, None, Some("Google Account".to_string()))
+                let (conn, email, name) = antigravity_login();
+                (conn, email, name, Some("Google Account".to_string()))
             }
             AgentId::Opencode => (
                 true,
@@ -356,7 +356,7 @@ fn verify_login(id: AgentId) -> Option<(bool, Option<String>)> {
 
 fn verify_antigravity_login() -> Option<(bool, Option<String>)> {
     let _program = resolve_executable(AgentId::Antigravity.descriptor())?;
-    let (connected, email) = antigravity_login();
+    let (connected, email, _) = antigravity_login();
     Some((connected, email))
 }
 
@@ -1025,7 +1025,10 @@ fn login_status(id: AgentId) -> (bool, Option<String>) {
         AgentId::Codex => (codex_auth_file().is_some(), codex_account_info().0),
         AgentId::Opencode => (opencode_auth_file().is_some(), None),
         AgentId::Cursor => (cursor_auth_file().is_some(), None),
-        AgentId::Antigravity => antigravity_login(),
+        AgentId::Antigravity => {
+            let (conn, email, _) = antigravity_login();
+            (conn, email)
+        }
         AgentId::Devin | AgentId::Grok | AgentId::Hermes | AgentId::Pi => (false, None),
     }
 }
@@ -1213,33 +1216,33 @@ fn cursor_auth_file() -> Option<PathBuf> {
     None
 }
 
-fn antigravity_login() -> (bool, Option<String>) {
-    let email = antigravity_email();
-    if email.is_some() {
-        return (true, email);
+fn antigravity_login() -> (bool, Option<String>, Option<String>) {
+    let (email, name) = antigravity_identity();
+    if email.is_some() || name.is_some() {
+        return (true, email, name);
     }
     if antigravity_has_keyring() {
-        return (true, None);
+        return (true, None, None);
     }
-    (false, None)
+    (false, None, None)
 }
 
-fn antigravity_email() -> Option<String> {
+fn antigravity_identity() -> (Option<String>, Option<String>) {
     #[cfg(target_os = "macos")]
     {
-        antigravity_email_macos()
+        antigravity_identity_macos()
     }
     #[cfg(target_os = "linux")]
     {
-        antigravity_email_linux()
+        antigravity_identity_linux()
     }
     #[cfg(target_os = "windows")]
     {
-        antigravity_email_windows()
+        (antigravity_email_windows(), None)
     }
     #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
     {
-        None
+        (None, None)
     }
 }
 
@@ -1290,8 +1293,8 @@ fn antigravity_has_keyring() -> bool {
 }
 
 #[cfg(target_os = "macos")]
-fn antigravity_email_macos() -> Option<String> {
-    let output = std::process::Command::new("/usr/bin/security")
+fn antigravity_identity_macos() -> (Option<String>, Option<String>) {
+    let Ok(output) = std::process::Command::new("/usr/bin/security")
         .args([
             "find-generic-password",
             "-s",
@@ -1303,27 +1306,35 @@ fn antigravity_email_macos() -> Option<String> {
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        return (None, None);
+    };
     if !output.status.success() {
-        return None;
+        return (None, None);
     }
-    let secret = String::from_utf8(output.stdout).ok()?;
-    antigravity_email_from_secret(secret.trim())
+    let Ok(secret) = String::from_utf8(output.stdout) else {
+        return (None, None);
+    };
+    antigravity_identity_from_secret(secret.trim())
 }
 
 #[cfg(target_os = "linux")]
-fn antigravity_email_linux() -> Option<String> {
-    let output = std::process::Command::new("secret-tool")
+fn antigravity_identity_linux() -> (Option<String>, Option<String>) {
+    let Ok(output) = std::process::Command::new("secret-tool")
         .args(["lookup", "service", "gemini", "username", "antigravity"])
         .stdin(Stdio::null())
         .stderr(Stdio::null())
         .output()
-        .ok()?;
+    else {
+        return (None, None);
+    };
     if !output.status.success() {
-        return None;
+        return (None, None);
     }
-    let secret = String::from_utf8(output.stdout).ok()?;
-    antigravity_email_from_secret(secret.trim())
+    let Ok(secret) = String::from_utf8(output.stdout) else {
+        return (None, None);
+    };
+    antigravity_identity_from_secret(secret.trim())
 }
 
 #[cfg(target_os = "windows")]
@@ -1349,48 +1360,65 @@ fn antigravity_email_windows() -> Option<String> {
     None
 }
 
-fn antigravity_email_from_secret(secret: &str) -> Option<String> {
+fn antigravity_identity_from_secret(secret: &str) -> (Option<String>, Option<String>) {
     use base64::Engine;
     let json_str = if let Some(b64) = secret.strip_prefix("go-keyring-base64:") {
-        let bytes = base64::engine::general_purpose::STANDARD
-            .decode(b64.trim())
-            .ok()?;
-        String::from_utf8(bytes).ok()?
+        let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(b64.trim()) else {
+            return (None, None);
+        };
+        let Ok(s) = String::from_utf8(bytes) else {
+            return (None, None);
+        };
+        s
     } else {
         secret.to_string()
     };
 
-    let value: serde_json::Value = serde_json::from_str(&json_str).ok()?;
-    if let Some(email) = value.get("email").and_then(serde_json::Value::as_str) {
-        if !email.is_empty() {
-            return Some(email.to_string());
-        }
-    }
-    if let Some(email) = value
-        .get("id_token_email")
-        .and_then(serde_json::Value::as_str)
-    {
-        if !email.is_empty() {
-            return Some(email.to_string());
-        }
-    }
-
-    let id_token = value.get("id_token")?.as_str()?;
-    let payload_b64 = id_token.split('.').nth(1)?;
-
-    let payload_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
-        .decode(payload_b64)
-        .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
-        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload_b64))
-        .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload_b64))
-        .ok()?;
-
-    let payload: serde_json::Value = serde_json::from_slice(&payload_bytes).ok()?;
-    payload
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&json_str) else {
+        return (None, None);
+    };
+    let mut email = value
         .get("email")
+        .or_else(|| value.get("id_token_email"))
         .and_then(serde_json::Value::as_str)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
+        .map(str::to_owned);
+    let mut name = value
+        .get("name")
+        .and_then(serde_json::Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+
+    if let Some(id_token) = value.get("id_token").and_then(serde_json::Value::as_str)
+        && let Some(payload_b64) = id_token.split('.').nth(1)
+        && let Ok(payload_bytes) = base64::engine::general_purpose::URL_SAFE_NO_PAD
+            .decode(payload_b64)
+            .or_else(|_| base64::engine::general_purpose::URL_SAFE.decode(payload_b64))
+            .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload_b64))
+            .or_else(|_| base64::engine::general_purpose::STANDARD.decode(payload_b64))
+        && let Ok(payload) = serde_json::from_slice::<serde_json::Value>(&payload_bytes)
+    {
+        if email.is_none() {
+            email = payload
+                .get("email")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+        if name.is_none() {
+            name = payload
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+        }
+    }
+    (email, name)
+}
+
+#[cfg(test)]
+fn antigravity_email_from_secret(secret: &str) -> Option<String> {
+    antigravity_identity_from_secret(secret).0
 }
 
 /// Whether the macOS Keychain holds an entry under `service` and `account`.

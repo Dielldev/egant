@@ -685,22 +685,26 @@ pub fn fetch_opencode_usage() -> Result<crate::dto::OpencodeUsageDto, String> {
 struct AntigravityLine {
     step_index: Option<u64>,
     created_at: Option<String>,
+    model: Option<String>,
     input_tokens: Option<u64>,
     output_tokens: Option<u64>,
     cache_read_tokens: Option<u64>,
 }
 
 fn is_valid_antigravity_model(candidate: &str) -> bool {
-    if candidate.is_empty() || candidate.len() > 40 {
+    if candidate.is_empty() || candidate.len() > 48 {
         return false;
     }
-    if !candidate
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '.')
-    {
+    if !candidate.chars().all(|c| {
+        c.is_ascii_alphanumeric() || c == ' ' || c == '-' || c == '.' || c == '(' || c == ')'
+    }) {
         return false;
     }
-    candidate.to_ascii_lowercase().starts_with("gemini")
+    let lower = candidate.to_ascii_lowercase();
+    lower.starts_with("gemini")
+        || lower.starts_with("claude")
+        || lower.starts_with("gpt")
+        || lower.starts_with("orchestrator")
 }
 
 fn parse_antigravity(path: &Path) -> Vec<Rec> {
@@ -752,6 +756,11 @@ fn parse_antigravity(path: &Path) -> Vec<Rec> {
         let Some(t) = parsed.created_at.as_deref().and_then(parse_iso) else {
             return;
         };
+        if let Some(line_model) = parsed.model.as_deref()
+            && is_valid_antigravity_model(line_model)
+        {
+            model = line_model.to_ascii_lowercase().replace(' ', "-");
+        }
         let i = parsed.input_tokens.unwrap_or(0);
         let o = parsed.output_tokens.unwrap_or(0);
         let c = parsed.cache_read_tokens.unwrap_or(0);

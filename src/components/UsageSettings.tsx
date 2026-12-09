@@ -12,6 +12,7 @@ import { api } from "../lib/api";
 import { log } from "../lib/logger";
 import { formatTokens } from "../lib/transcript";
 import type {
+  AntigravityUsage,
   ClaudeUsage,
   CodexUsage,
   ModelUsageStat,
@@ -72,10 +73,14 @@ export function providerGroupFor(agent: string, model: string): {
   const lowerAgent = agent.toLowerCase();
   const lowerModel = model.toLowerCase();
 
-  // Cursor bills its own plan whichever lab's model it routes to, so its
-  // sessions group under Cursor rather than under "gpt-…" or "claude-…".
+  // Cursor and Antigravity each bill their own plan whichever lab's model
+  // they route to, so their sessions group under their own provider rather
+  // than under "gpt-…" or "claude-…".
   if (lowerAgent === "cursor") {
     return { id: "cursor", name: "Cursor", vendor: "cursor" };
+  }
+  if (lowerAgent === "antigravity") {
+    return { id: "google", name: "Google / Antigravity", vendor: "antigravity" };
   }
   if (lowerAgent === "claude" || lowerModel.startsWith("claude")) {
     return { id: "anthropic", name: "Anthropic / Claude", vendor: "claude" };
@@ -90,11 +95,8 @@ export function providerGroupFor(agent: string, model: string): {
   ) {
     return { id: "openai", name: "OpenAI / Codex", vendor: "openai" };
   }
-  if (
-    lowerAgent === "antigravity" ||
-    lowerModel.startsWith("gemini")
-  ) {
-    return { id: "google", name: "Google / Antigravity", vendor: "google" };
+  if (lowerModel.startsWith("gemini") || lowerModel.startsWith("orchestrator")) {
+    return { id: "google", name: "Google / Antigravity", vendor: "antigravity" };
   }
   if (lowerAgent === "opencode") {
     return { id: "opencode", name: "OpenCode", vendor: "opencode" };
@@ -152,6 +154,8 @@ export function UsageSection() {
   const fetchClaudeUsage = useEgant((s) => s.fetchClaudeUsage);
   const codexUsage = useEgant((s) => s.codexUsage);
   const fetchCodexUsage = useEgant((s) => s.fetchCodexUsage);
+  const antigravityUsage = useEgant((s) => s.antigravityUsage);
+  const fetchAntigravityUsage = useEgant((s) => s.fetchAntigravityUsage);
   const opencodeUsage = useEgant((s) => s.opencodeUsage);
   const fetchOpencodeUsage = useEgant((s) => s.fetchOpencodeUsage);
 
@@ -174,6 +178,7 @@ export function UsageSection() {
         }),
         fetchClaudeUsage().catch(() => null),
         fetchCodexUsage().catch(() => null),
+        fetchAntigravityUsage(isRefresh).catch(() => null),
         fetchOpencodeUsage().catch(() => null),
         verifyAgents().catch(() => null),
       ]);
@@ -185,7 +190,13 @@ export function UsageSection() {
       setLoading(false);
       setRefreshing(false);
     }
-  }, [fetchClaudeUsage, fetchCodexUsage, fetchOpencodeUsage, verifyAgents]);
+  }, [
+    fetchClaudeUsage,
+    fetchCodexUsage,
+    fetchAntigravityUsage,
+    fetchOpencodeUsage,
+    verifyAgents,
+  ]);
 
   useEffect(() => {
     void loadData();
@@ -228,7 +239,7 @@ export function UsageSection() {
     // Pre-populate standard providers
     getOrCreateSection("anthropic", "Anthropic / Claude", "claude", "claude");
     getOrCreateSection("openai", "OpenAI / Codex", "openai", "codex");
-    getOrCreateSection("google", "Google / Antigravity", "google", "antigravity");
+    getOrCreateSection("google", "Google / Antigravity", "antigravity", "antigravity");
     getOrCreateSection("opencode", "OpenCode", "opencode", "opencode");
 
     // Add stats from token activity logs
@@ -395,6 +406,7 @@ export function UsageSection() {
               section={sec}
               claudeUsage={sec.id === "anthropic" ? claudeUsage : null}
               codexUsage={sec.id === "openai" ? codexUsage : null}
+              antigravityUsage={sec.id === "google" ? antigravityUsage : null}
               opencodeUsage={sec.id === "opencode" ? opencodeUsage : null}
               now={now}
             />
@@ -409,12 +421,14 @@ function ProviderUsageCard({
   section,
   claudeUsage,
   codexUsage,
+  antigravityUsage,
   opencodeUsage,
   now,
 }: {
   section: ProviderSectionData;
   claudeUsage: ClaudeUsage | null;
   codexUsage: CodexUsage | null;
+  antigravityUsage: AntigravityUsage | null;
   opencodeUsage: OpencodeUsageStats | null;
   now: number;
 }) {
@@ -522,9 +536,38 @@ function ProviderUsageCard({
       }
       return list;
     }
-    // Google / others: no plan quota endpoint we can read — show nothing here.
+    if (section.id === "google") {
+      if (antigravityUsage && antigravityUsage.buckets.length > 0) {
+        for (const bucket of antigravityUsage.buckets) {
+          const lower = `${bucket.window} ${bucket.id} ${bucket.name}`.toLowerCase();
+          const windowTitle =
+            lower.includes("5h") || lower.includes("five")
+              ? "5-hour limit"
+              : lower.includes("weekly") || lower.includes("7d")
+                ? "Weekly limit"
+                : bucket.name.replace(/\s*Remaining$/i, "").trim();
+          const groupLabel =
+            bucket.group && bucket.group !== "Antigravity" ? bucket.group : null;
+          list.push({
+            key: bucket.id || `${bucket.group}-${bucket.window}`,
+            name: groupLabel ? `${groupLabel} · ${windowTitle}` : windowTitle,
+            percent: Math.min(100, Math.max(0, Math.round(bucket.usedPercent))),
+            resetsAt: bucket.resetsAt,
+            statusText:
+              lower.includes("5h") || lower.includes("five")
+                ? "Rolling 5-hour window"
+                : lower.includes("weekly")
+                  ? "7-day tier quota"
+                  : bucket.description ?? undefined,
+            vendor: "antigravity",
+          });
+        }
+      }
+      return list;
+    }
+    // Others: no plan quota endpoint we can read — show nothing here.
     return list;
-  }, [section, claudeUsage, codexUsage, opencodeUsage]);
+  }, [section, claudeUsage, codexUsage, antigravityUsage, opencodeUsage]);
 
   // Primary percentage to show in the provider header badge — only when there
   // are real windows to average over.
@@ -584,7 +627,7 @@ function ProviderUsageCard({
               : section.id === "openai"
                 ? "Codex didn't report a plan quota right now — it may be signed in with an API key, or the endpoint is unavailable. Local activity is below."
                 : section.id === "google"
-                  ? "Google / Antigravity doesn't expose a plan quota we can read — local activity is below."
+                  ? "Google / Antigravity didn't report a plan quota right now — make sure agy is installed and signed in. Local activity is below."
                   : section.id === "opencode" && opencodeUsage
                     ? null
                     : "No plan quota to show for this provider."}
